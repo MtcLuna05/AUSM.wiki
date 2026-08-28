@@ -1,35 +1,45 @@
 # Custom Skybox and Distance LOD API
 
-AUSM exposes two shader-pack integration points in generated 1.12.2 Euphoria and Complementary-derived patches. They are owned by AUSM: pack authors should use the documented uniforms and helper functions, but should not redeclare or set them.
+This page is for shader-pack authors who want their packs to work with AUSM's skybox repair and distance-LOD controls. These interfaces are client-side and optional: a pack must retain its normal appearance when AUSM is absent or the related option is disabled.
 
-## Skybox repair
+## Skybox integration
 
-AUSM transforms the final program and makes the following uniforms available:
+AUSM provides these runtime uniforms to the final presentation pass:
 
 ```glsl
 uniform int ausmSkyboxRepair;
 uniform int ausmUiSkyRepair;
 ```
 
-`ausmSkyboxRepair` is `1` only when AUSM has identified the current world as needing its lower-sky repair. `ausmUiSkyRepair` is the corresponding GUI-world safeguard. A pack that supplies its own `final.fsh` should preserve these uniforms and the final colour path; AUSM injects its repair after the original final main function and applies it only to sky pixels (depth near 1.0 and no nearby scene geometry).
+They are boolean-style values. `ausmSkyboxRepair` is non-zero when AUSM has selected its lower-sky correction for the current world; `ausmUiSkyRepair` covers GUI/menu worlds. Do not assign either uniform, replace it with a constant, or declare it a second time.
 
-The repair is deliberately runtime-controlled. Do not force either uniform to a constant or add a duplicate declaration: AUSM supplies both declarations when they are absent.
+For a custom final pass, preserve the normal final colour and depth paths and treat both values as opt-in repair signals. In particular, do not discard or overwrite depth-1.0 sky pixels before your final sky treatment has run. A safe custom branch looks like this:
 
-## Distance LOD fallback
+```glsl
+// `color` is the final scene colour and `depth` is the scene depth.
+if (ausmSkyboxRepair > 0 && depth > 0.999) {
+    // Keep a valid sky colour here, or blend your own sky colour into color.
+    color.rgb = mix(color.rgb, mySkyColor(uv), mySkyRepairWeight(uv));
+}
+```
 
-Generated shader patches declare their support in `shaders/shaders.properties`:
+Use a conservative blend rather than treating every far-depth pixel as missing sky: clouds, portals, and modded sky effects can also render at far depth. AUSM's own repair remains active, so packs normally only need this branch when they replace the final sky/presentation route themselves.
+
+## Distance LOD integration
+
+The LOD interface lets a pack reduce expensive distant terrain and water work while keeping the feature fully switchable. Declare support in `shaders/shaders.properties`:
 
 ```properties
 ausm.lod.api=1
 ```
 
-Terrain and water programs receive this include before their regular program body:
+Vendor the current [`distantLod.glsl`](https://github.com/MtcLuna05/AUSM/blob/master/src/main/resources/assets/ausm/euphoria_entree_overlay/shaders/lib/ausm/distantLod.glsl) helper into your pack at `shaders/lib/ausm/distantLod.glsl`, then include it in every terrain or water program that uses the API:
 
 ```glsl
 #include "/lib/ausm/distantLod.glsl"
 ```
 
-The helper exposes the following public option and runtime uniforms:
+The helper declares the option and runtime inputs:
 
 ```glsl
 #define AUSM_LOD_FALLBACK 1 // [0 1]
@@ -41,9 +51,9 @@ uniform float ausmLod3RadiusBlocks;
 uniform float ausmLod4RadiusBlocks;
 ```
 
-`AUSM_LOD_FALLBACK` is shown under **AUSM Patches → Distance LOD**. With it enabled, AUSM gradually reduces distant terrain and water detail, turns foliage waving off at the LOD 2 boundary, and fades optional detail after LOD 4.
+Never write these uniforms. Guard any LOD-specific work with `AUSM_LOD_FALLBACK == 1 && ausmLodFallbackEnabled > 0`, either directly or through the helper functions below.
 
-### Helper functions
+### Functions
 
 ```glsl
 float ausmLodTransition(float playerDistance);
@@ -56,13 +66,36 @@ int ausmEntreeLodSampleCount(int fullResolutionSamples, float resolutionScale);
 float ausmEntreeReflectionMipBias(float reflectionDistance);
 ```
 
-Use `ausmEntreeDetailWeight` or `ausmEntreeWaterDetailWeight` to blend expensive vertex/detail effects down with distance. Use `ausmEntreeFoliageWaveWeight` for foliage-specific waving: it remains fully enabled through LOD 1 and switches off at LOD 2. `ausmEntreeLodResolutionScale` returns 1x, 2x, 4x, or 8x according to the active tier; it can drive sampling budgets through `ausmEntreeLodSampleCount` and reflection mip selection through `ausmEntreeReflectionMipBias`.
+`ausmEntreeDetailWeight` and `ausmEntreeWaterDetailWeight` return a smooth 0-to-1 blend weight for terrain and water detail. Apply the weight by blending the *result* of an expensive effect, not by branching a texture lookup with implicit derivatives.
 
-### Client ranges
+```glsl
+vec3 displaced = position.xyz;
+applyExpensiveTerrainWave(displaced);
+position.xyz = mix(position.xyz, displaced, ausmEntreeDetailWeight(position.xyz));
+```
 
-The default boundaries are 96, 144, 192, and 240 blocks for LOD 1 through LOD 4. They can be changed in AUSM's client configuration, in 16-block steps, from 16 to 2048 blocks. Keep the values ascending so the distance transitions remain meaningful.
+Use `ausmEntreeFoliageWaveWeight` specifically for foliage animation. It is 1 through LOD 1 and becomes 0 at the LOD 2 boundary, avoiding unstable distant foliage motion.
 
-### Compatibility contract
+```glsl
+vec3 waved = position.xyz;
+applyFoliageWave(waved);
+position.xyz = mix(position.xyz, waved, ausmEntreeFoliageWaveWeight(position.xyz));
+```
 
-Only generated AUSM patches should add `ausm.lod.api=1` and the bundled include. Third-party packs can use the same symbols only after they include the helper and preserve AUSM's uniform names. The feature is inert when the fallback option is disabled, so supported packs can keep a single shader source for both modes.
+For screen-space or ray-marched effects, use `ausmEntreeLodResolutionScale` to reduce the sampling budget and `ausmEntreeLodSampleCount` to keep at least one sample. `ausmEntreeReflectionMipBias` is suitable for selecting a coarser reflection mip at distance. `ausmEntreeLodFeatureWeight` is the final fade-out weight after LOD 4.
+
+```glsl
+float distance = length(playerPosition);
+float scale = ausmEntreeLodResolutionScale(distance);
+int samples = ausmEntreeLodSampleCount(16, scale);
+float featureWeight = ausmEntreeLodFeatureWeight(distance);
+```
+
+## Compatibility rules
+
+- Keep the helper's uniform names and function signatures unchanged.
+- Preserve the `AUSM_LOD_FALLBACK` option so players can disable the integration.
+- Use the supplied smooth weights to blend visual detail; avoid hard distance cut-offs.
+- Do not assume the four radii have their default values. Read the uniforms every frame.
+- Test both fallback states and a range of distances, including the LOD 1, LOD 2, and LOD 4 boundaries.
 
